@@ -496,13 +496,16 @@ def scan_workspace(root):
 def js_tokens(line, open_tokens):
     """One JS/TS line as ('code', text) and ('string', text) tokens; comments are dropped.
     The `${...}` of a template literal is code again. `open_tokens` carries an unclosed block
-    comment or template literal over to the next line."""
+    comment, string continued by a trailing backslash, or template literal over to the next line.
+    Each `${...}` entry also counts the braces opened inside it, so an object literal does not
+    end the expression."""
     tokens = []
     start = 0
     i = 0
     while i < len(line):
         c, pair = line[i], line[i:i + 2]
-        if open_tokens[-1:] == ['/*']:
+        top = open_tokens[-1] if open_tokens else None
+        if top == '/*':
             end = line.find('*/', i)
             if end < 0:
                 start = len(line)
@@ -510,17 +513,17 @@ def js_tokens(line, open_tokens):
             open_tokens.pop()
             i = start = end + 2
             continue
-        in_text = open_tokens and open_tokens[-1] != '${'
+        in_text = isinstance(top, str) and top in ('"', "'", '`')
         if in_text and c == '\\':
             # A backslash escapes the next character.
             i += 2
-        elif in_text and c == open_tokens[-1]:
+        elif in_text and c == top:
             open_tokens.pop()
             tokens.append(('string', line[start:i]))
             i = start = i + 1
-        elif in_text and open_tokens[-1] == '`' and pair == '${':
+        elif in_text and top == '`' and pair == '${':
             tokens.append(('string', line[start:i]))
-            open_tokens.append('${')
+            open_tokens.append(['${', 0])
             i = start = i + 2
         elif not in_text and pair == '/*':
             tokens.append(('code', line[start:i]))
@@ -532,15 +535,24 @@ def js_tokens(line, open_tokens):
             tokens.append(('code', line[start:i]))
             open_tokens.append(c)
             i = start = i + 1
-        elif not in_text and c == '}' and open_tokens and open_tokens[-1] == '${':
-            tokens.append(('code', line[start:i]))
-            open_tokens.pop()
-            i = start = i + 1
+        elif not in_text and isinstance(top, list):
+            if c == '{':
+                top[1] += 1
+            elif c == '}':
+                if top[1]:
+                    top[1] -= 1
+                else:
+                    tokens.append(('code', line[start:i]))
+                    open_tokens.pop()
+                    start = i + 1
+            i += 1
         else:
             i += 1
-    kind = 'string' if open_tokens and open_tokens[-1] not in ('${', '/*') else 'code'
-    # A quoted string cannot span lines; only a block comment or a template can.
-    if open_tokens and open_tokens[-1] in ('"', "'"):
+    kind = 'string' if (open_tokens and isinstance(open_tokens[-1], str)
+                        and open_tokens[-1] in ('"', "'", '`')) else 'code'
+    # A quoted string cannot span lines unless a backslash continues it.
+    if (open_tokens and isinstance(open_tokens[-1], str) and open_tokens[-1] in ('"', "'")
+            and i <= len(line)):
         open_tokens.pop()
     tokens.append((kind, line[start:i]))
     return [token for token in tokens if token[1]]
@@ -548,7 +560,9 @@ def js_tokens(line, open_tokens):
 
 def vite_names(tokens):
     """The names that import.meta.env reads in one line: `.NAME` in code, or a string
-    directly inside `env[...]`. A key that is computed is not read."""
+    directly inside `env[...]`. A key that is computed is not read. Whitespace-only code
+    tokens are skipped, so a comment between the bracket and the key is harmless."""
+    tokens = [(kind, text) for kind, text in tokens if kind == 'string' or text.strip()]
     names = []
     for n, (kind, text) in enumerate(tokens):
         if kind != 'code':

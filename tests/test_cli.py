@@ -149,6 +149,20 @@ class TestSetupDoctor(unittest.TestCase):
         self.assertNotIn('not-a-real-secret', raw)
         self.assertNotIn('https://example.invalid', raw)
 
+    def test_vite_tokenizer_handles_line_continuations_and_nested_braces(self):
+        self.write('app.ts', (
+            'const continued = "text \\\n'                                       # 1: string continues
+            'import.meta.env.VITE_NOT_CODE";\n'                                  # 2: still in the string
+            'const nested = `${({x: 1}).x + import.meta.env.VITE_NESTED}`;\n'    # 3: found in ${}
+            'const bracket = import.meta.env[ /* comment */ "VITE_COMMENTED"];\n'  # 4: found
+        ))
+        with patch('subprocess.run', side_effect=AssertionError('unexpected execution')):
+            report = self.scan()
+        undocumented = sorted((f['message'], f['evidence']) for f in report['findings'] if f['code'] == 'env-undocumented')
+        self.assertEqual(undocumented, sorted(
+            (f'Source references {key}, not found in examples or recognized local definitions.', f'app.ts:{line}')
+            for key, line in (('VITE_NESTED', 3), ('VITE_COMMENTED', 4))))
+
     def test_project_code_never_executed(self):
         self.write('package.json', '{"scripts":{"dev":"touch DO_NOT_CREATE"}}')
         self.write('setup.py', 'from pathlib import Path; Path("DO_NOT_CREATE").touch()')
