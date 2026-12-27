@@ -27,6 +27,12 @@ ENV_REF = re.compile(
     r"""\bos\.(?:getenv\(|environ\.get\(|environ\[)\s*['"]([A-Za-z_]\w*)['"]""",
     re.ASCII,
 )
+JS_SUFFIXES = {'.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'}
+# Vite exposes import.meta.env. Its five documented built-ins are not project settings.
+VITE_DOT = re.compile(r"\bimport\.meta\.env\.([A-Za-z_]\w*)", re.ASCII)
+VITE_BRACKET = re.compile(r"\bimport\.meta\.env\s*\[\s*\Z", re.ASCII)
+VITE_BUILT_INS = {'BASE_URL', 'MODE', 'DEV', 'PROD', 'SSR'}
+NAME = re.compile(r"[A-Za-z_]\w*\Z", re.ASCII)
 TOOL_NAMES = ('python', 'node', 'npm', 'pnpm', 'yarn', 'bun', 'uv', 'poetry', 'docker')
 PINS = {'package-lock.json': 'npm', 'npm-shrinkwrap.json': 'npm',
         'pnpm-lock.yaml': 'pnpm', 'yarn.lock': 'yarn', 'bun.lock': 'bun',
@@ -355,10 +361,16 @@ class Scan:
                 rel = str(path.relative_to(self.root))
                 data = self.read(rel)
                 if data:
+                    vite = path.suffix in JS_SUFFIXES
+                    open_tokens = []
                     for n, line in enumerate(data.splitlines(), 1):
                         for match in ENV_REF.finditer(line):
                             key = next(g for g in match.groups() if g)
                             references.setdefault(key, f'{rel}:{n}')
+                        if vite:
+                            for key in vite_names(js_tokens(line, open_tokens)):
+                                if key not in VITE_BUILT_INS:
+                                    references.setdefault(key, f'{rel}:{n}')
             if capped:
                 break
         if capped:
@@ -480,6 +492,75 @@ def scan_workspace(root):
             'scope': 'bounded workspace manifest discovery; per-project source scans',
             'projects': projects, 'workspace_findings': findings,
             'summary': summary, 'discovery_capped': capped}
+
+def js_tokens(line, open_tokens):
+    """One JS/TS line as ('code', text) and ('string', text) tokens; comments are dropped.
+    The `${...}` of a template literal is code again. `open_tokens` carries an unclosed block
+    comment or template literal over to the next line."""
+    tokens = []
+    start = 0
+    i = 0
+    while i < len(line):
+        c, pair = line[i], line[i:i + 2]
+        if open_tokens[-1:] == ['/*']:
+            end = line.find('*/', i)
+            if end < 0:
+                start = len(line)
+                break
+            open_tokens.pop()
+            i = start = end + 2
+            continue
+        in_text = open_tokens and open_tokens[-1] != '${'
+        if in_text and c == '\\':
+            # A backslash escapes the next character.
+            i += 2
+        elif in_text and c == open_tokens[-1]:
+            open_tokens.pop()
+            tokens.append(('string', line[start:i]))
+            i = start = i + 1
+        elif in_text and open_tokens[-1] == '`' and pair == '${':
+            tokens.append(('string', line[start:i]))
+            open_tokens.append('${')
+            i = start = i + 2
+        elif not in_text and pair == '/*':
+            tokens.append(('code', line[start:i]))
+            open_tokens.append('/*')
+            i = start = i + 2
+        elif not in_text and pair == '//':
+            break
+        elif not in_text and c in '"\'`':
+            tokens.append(('code', line[start:i]))
+            open_tokens.append(c)
+            i = start = i + 1
+        elif not in_text and c == '}' and open_tokens and open_tokens[-1] == '${':
+            tokens.append(('code', line[start:i]))
+            open_tokens.pop()
+            i = start = i + 1
+        else:
+            i += 1
+    kind = 'string' if open_tokens and open_tokens[-1] not in ('${', '/*') else 'code'
+    # A quoted string cannot span lines; only a block comment or a template can.
+    if open_tokens and open_tokens[-1] in ('"', "'"):
+        open_tokens.pop()
+    tokens.append((kind, line[start:i]))
+    return [token for token in tokens if token[1]]
+
+
+def vite_names(tokens):
+    """The names that import.meta.env reads in one line: `.NAME` in code, or a string
+    directly inside `env[...]`. A key that is computed is not read."""
+    names = []
+    for n, (kind, text) in enumerate(tokens):
+        if kind != 'code':
+            continue
+        names.extend(VITE_DOT.findall(text))
+        after = tokens[n + 1:n + 3]
+        if (VITE_BRACKET.search(text) and len(after) == 2 and after[0][0] == 'string'
+                and after[1][0] == 'code' and after[1][1].lstrip().startswith(']')
+                and NAME.fullmatch(after[0][1])):
+            names.append(after[0][1])
+    return names
+
 
 def compare_python(spec):
     """Evaluate only simple numeric comma-separated comparisons; otherwise unknown."""
