@@ -284,6 +284,59 @@ class TestSetupDoctor(unittest.TestCase):
         result = scan_workspace(self.root)
         self.assertIn('workspace-manager-mismatch', self.codes(result['projects'][1]))
 
+    def test_pnpm_workspace_members(self):
+        self.write('package.json', '{"packageManager":"pnpm@9"}')
+        self.write('pnpm-lock.yaml', 'lockfileVersion: 9\n')
+        self.write('pnpm-workspace.yaml', "# members\npackages:\n  - 'apps/*' # one level\n  - tools/cli\n")
+        self.write('apps/web/package.json', '{}')
+        self.write('tools/cli/package.json', '{"packageManager":"npm@10"}')
+        self.write('apps/web/demo/package.json', '{}')
+        self.write('tools/other/package.json', '{}')
+        result = scan_workspace(self.root)
+        self.assertEqual(result['workspace_findings'], [])
+        projects = {p['project']: p for p in result['projects']}
+        self.assertTrue(projects['apps/web']['declared_node_workspace_member'])
+        self.assertIn('node-lock-inherited', self.codes(projects['apps/web']))
+        self.assertNotIn('node-lock-missing', self.codes(projects['apps/web']))
+        self.assertIn('workspace-manager-mismatch', self.codes(projects['tools/cli']))
+        for name in ('apps/web/demo', 'tools/other'):
+            self.assertFalse(projects[name]['declared_node_workspace_member'])
+            self.assertIn('node-lock-missing', self.codes(projects[name]))
+
+    def test_pnpm_workspace_does_not_inherit_other_managers_lockfiles(self):
+        self.write('pnpm-workspace.yaml', 'packages:\n  - "apps/*"\n')
+        self.write('apps/web/package.json', '{}')
+        self.write('package-lock.json', '{}')
+        self.assertIn('node-lock-missing', self.codes(scan_workspace(self.root)['projects'][1]))
+
+    def test_pnpm_workspace_unverified_list_does_not_confirm_membership(self):
+        self.write('package.json', '{"workspaces":["apps/*"]}')
+        self.write('pnpm-lock.yaml', '')
+        self.write('apps/web/package.json', '{}')
+        for entry in ("'!apps/web'", 'apps/**', '../outside', '["apps/*"]', "'unterminated",
+                      '*alias', '!!str PRIVATE_VALUE', 'apps/*\nother: true',
+                      "apps/* # comment\r  - '!apps/web'", 'apps/* # invalid\x00'):
+            with self.subTest(entry=entry):
+                self.write('pnpm-workspace.yaml', f'packages:\n  - apps/*\n  - {entry}\n')
+                result = scan_workspace(self.root)
+                self.assertIn('workspace-pnpm-unparsed', [f['code'] for f in result['workspace_findings']])
+                self.assertFalse(result['projects'][1]['declared_node_workspace_member'])
+                self.assertNotIn('PRIVATE_VALUE', json.dumps(result))
+
+    def test_pnpm_workspace_symlink_is_skipped(self):
+        self.write('pnpm-lock.yaml', '')
+        self.write('apps/web/package.json', '{}')
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / 'workspace.yaml'
+            target.write_text('packages:\n  - apps/*\n', encoding='utf-8')
+            try:
+                (self.root / 'pnpm-workspace.yaml').symlink_to(target)
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) != 1314:
+                    raise
+                self.skipTest('Windows symlink privilege unavailable')
+            self.assertIn('node-lock-missing', self.codes(scan_workspace(self.root)['projects'][1]))
+
     def test_workspace_cross_package_requirements(self):
         self.write('requirements-common.txt', 'example-package')
         self.write('apps/api/requirements.txt', '-r ../../requirements-common.txt')

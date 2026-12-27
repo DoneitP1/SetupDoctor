@@ -481,6 +481,34 @@ def _workspace_patterns(root):
             unverified = True
     return tuple(supported), unverified
 
+def _pnpm_workspace_patterns(root):
+    """Read only a standalone packages block list. One exclusion can change the entire list."""
+    text = Scan(root).read('pnpm-workspace.yaml')
+    if text is None or not re.sub(r'[\r\n\t]', '', text).isprintable():
+        return None
+    # Strip only comments separated from the scalar by whitespace.
+    lines = (re.sub(r'(?<!\S)#.*', '', line).rstrip(' ') for line in text.splitlines())
+    lines = filter(None, lines)
+    if next(lines, None) != 'packages:':
+        return None
+    patterns = []
+    indent = None
+    for line in lines:
+        match = re.fullmatch(r"""( *)- +(['"]?)([A-Za-z0-9_./*?-]{1,160})\2""", line)
+        if not match:
+            return None
+        spaces, quote, pattern = match.groups()
+        if indent is not None and spaces != indent:
+            return None
+        indent = spaces
+        if '**' in pattern or any(part in ('', '.', '..') for part in pattern.split('/')):
+            return None
+        # Don't treat aliases or implicitly typed YAML scalars as path strings.
+        if not quote and (not pattern[0].isalpha() or pattern.lower() in ('true', 'false', 'null')):
+            return None
+        patterns.append(pattern)
+    return tuple(patterns) or None
+
 def _declared_member(relative, patterns):
     """Match supported simple workspace globs, one path segment at a time."""
     from fnmatch import fnmatchcase
@@ -495,8 +523,16 @@ def scan_workspace(root):
     patterns, patterns_unverified = _workspace_patterns(root)
     manager_locks = [name for name in PINS if (root/name).is_file()
                      and not (root/name).is_symlink()]
-    # npm/Yarn/Bun JSON workspaces only. pnpm YAML is detected but not parsed.
     root_lock = manager_locks[0] if len(manager_locks) == 1 else None
+    pnpm_file = root / 'pnpm-workspace.yaml'
+    pnpm_patterns = ()
+    if not pnpm_file.is_symlink() and pnpm_file.is_file():
+        pnpm_patterns = _pnpm_workspace_patterns(root)
+        # Only a pnpm lockfile can be shared through a pnpm declaration.
+        if root_lock == 'pnpm-lock.yaml':
+            patterns = pnpm_patterns or ()
+        elif root_lock is None and pnpm_patterns:
+            patterns += pnpm_patterns
     projects = []
     all_roots = [root] + members
     for path in all_roots:
@@ -513,7 +549,7 @@ def scan_workspace(root):
         findings.append(asdict(Finding('warning', 'workspace-limit',
             'Workspace discovery stopped or reached its configured depth; some projects may be omitted.',
             'workspace traversal', 'Scan an omitted application directory directly.')))
-    if (root/'pnpm-workspace.yaml').is_file() and not (root/'pnpm-workspace.yaml').is_symlink():
+    if pnpm_patterns is None:
         findings.append(asdict(Finding('info', 'workspace-pnpm-unparsed',
             'pnpm workspace declaration detected; YAML patterns were not parsed.',
             'pnpm-workspace.yaml', 'Review membership and the shared root lockfile manually.')))

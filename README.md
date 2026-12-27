@@ -68,7 +68,17 @@ This fixture has a Python API under `apps/api` and a Node frontend under `apps/w
 
 Workspace mode discovers manifest directories up to four levels below the selected root, with at most 1,000 directories and 40 nested projects. Each gets a separate report; a parent scan skips discovered nested project source to avoid duplicate findings.
 
-For npm/Yarn/Bun-style `package.json` declarations, simple single-segment globs such as `apps/*` and exact paths are recognized. If one root lockfile exists, matching members report it as inherited. An explicit conflicting member manager is an error. Relative requirements includes may point to another file within the workspace. `pnpm-workspace.yaml` is detected, but advanced YAML, recursive globs, negation and custom layouts are not interpreted; scan those app roots directly or inspect membership manually. Root `.env` values are never assumed inherited by children.
+For npm/Yarn/Bun-style `package.json` declarations, simple single-segment globs such as `apps/*` and exact paths are recognized. If one root lockfile exists, matching members report it as inherited. An explicit conflicting member manager is an error. Relative requirements includes may point to another file within the workspace. Root `.env` values are never assumed inherited by children.
+
+For pnpm, SetupDoctor recognizes a standalone `packages` list in `pnpm-workspace.yaml`. Each entry is an exact relative path or a pattern where wildcards match within a single path segment.
+
+```yaml
+packages:
+  - 'apps/*'
+  - 'tools/cli'
+```
+
+When `pnpm-lock.yaml` is the only root lockfile, this list determines which members can inherit it. Use quotes for patterns starting with a wildcard or a non-letter. Extra YAML keys, recursive globs, exclusions or malformed entries leave the entire list for manual review (`workspace-pnpm-unparsed`). A later exclusion could otherwise invalidate an earlier match.
 
 ## Recursive requirements checks
 
