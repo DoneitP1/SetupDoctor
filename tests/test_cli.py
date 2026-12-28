@@ -204,6 +204,18 @@ class TestSetupDoctor(unittest.TestCase):
             (f'Source references {key}, not found in examples or recognized local definitions.', f'app.ts:{line}')
             for key, line in (('VITE_NESTED', 3), ('VITE_COMMENTED', 4))))
 
+    def test_vite_computed_template_key_is_not_read(self):
+        self.write('app.ts', (
+            "const computed = import.meta.env[`VITE_TEST${''}`];\n"              # 1: interpolated, not read
+            "const plain = import.meta.env[`VITE_PLAIN`];\n"                      # 2: literal, found
+            "const suffix = import.meta.env[`VITE_${kind}`];\n"                   # 3: interpolated, not read
+        ))
+        with patch('subprocess.run', side_effect=AssertionError('unexpected execution')):
+            report = self.scan()
+        undocumented = sorted((f['message'], f['evidence']) for f in report['findings'] if f['code'] == 'env-undocumented')
+        self.assertEqual(undocumented, [
+            ('Source references VITE_PLAIN, not found in examples or recognized local definitions.', 'app.ts:2')])
+
     def test_project_code_never_executed(self):
         self.write('package.json', '{"scripts":{"dev":"touch DO_NOT_CREATE"}}')
         self.write('setup.py', 'from pathlib import Path; Path("DO_NOT_CREATE").touch()')

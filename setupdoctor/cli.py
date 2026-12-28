@@ -415,7 +415,7 @@ class Scan:
                           location, 'Determine whether optional or required; if required, document its name in an example file.')
         self.emit('info', 'env-scope', 'Environment check is name-only; it does not validate secret values or app loading.',
                   'environment names / standard .env files / static source patterns',
-                  'Custom config loaders, aliases, dynamic references and service connectivity require manual review.')
+                  'Custom config loaders, aliases, dynamic references, regular-expression literals and service connectivity require manual review.')
 
     def result(self):
         node = self.node()
@@ -548,7 +548,8 @@ def js_tokens(line, open_tokens):
     The `${...}` of a template literal is code again. `open_tokens` carries an unclosed block
     comment, string continued by a trailing backslash, or template literal over to the next line.
     Each `${...}` entry also counts the braces opened inside it, so an object literal does not
-    end the expression."""
+    end the expression. The text of a template literal that interpolates anything is
+    ('computed', text) rather than ('string', text): only part of the key is known then."""
     tokens = []
     start = 0
     i = 0
@@ -563,16 +564,17 @@ def js_tokens(line, open_tokens):
             open_tokens.pop()
             i = start = end + 2
             continue
-        in_text = isinstance(top, str) and top in ('"', "'", '`')
+        in_text = isinstance(top, str) and top in ('"', "'", '`', '`+')
         if in_text and c == '\\':
             # A backslash escapes the next character.
             i += 2
-        elif in_text and c == top:
+        elif in_text and (c == top or (top == '`+' and c == '`')):
             open_tokens.pop()
-            tokens.append(('string', line[start:i]))
+            tokens.append(('computed' if top == '`+' else 'string', line[start:i]))
             i = start = i + 1
-        elif in_text and top == '`' and pair == '${':
-            tokens.append(('string', line[start:i]))
+        elif in_text and top in ('`', '`+') and pair == '${':
+            # Interpolation: the text before it is only part of the key.
+            tokens.append(('computed', line[start:i]))
             open_tokens.append(['${', 0])
             i = start = i + 2
         elif not in_text and pair == '/*':
@@ -594,15 +596,16 @@ def js_tokens(line, open_tokens):
                 else:
                     tokens.append(('code', line[start:i]))
                     open_tokens.pop()
+                    if open_tokens and open_tokens[-1] == '`':
+                        open_tokens[-1] = '`+'
                     start = i + 1
             i += 1
         else:
             i += 1
-    kind = 'string' if (open_tokens and isinstance(open_tokens[-1], str)
-                        and open_tokens[-1] in ('"', "'", '`')) else 'code'
+    top = open_tokens[-1] if open_tokens else None
+    kind = 'computed' if top == '`+' else ('string' if top in ('"', "'", '`') else 'code')
     # A quoted string cannot span lines unless a backslash continues it.
-    if (open_tokens and isinstance(open_tokens[-1], str) and open_tokens[-1] in ('"', "'")
-            and i <= len(line)):
+    if isinstance(top, str) and top in ('"', "'") and i <= len(line):
         open_tokens.pop()
     tokens.append((kind, line[start:i]))
     return [token for token in tokens if token[1]]
@@ -610,8 +613,9 @@ def js_tokens(line, open_tokens):
 
 def vite_names(tokens):
     """The names that import.meta.env reads in one line: `.NAME` in code, or a string
-    directly inside `env[...]`. A key that is computed is not read. Whitespace-only code
-    tokens are skipped, so a comment between the bracket and the key is harmless."""
+    directly inside `env[...]`. A key that is computed is not read: neither an expression
+    nor a template literal that interpolates anything (`env[`NAME${x}`]`). Whitespace-only
+    code tokens are skipped, so a comment between the bracket and the key is harmless."""
     tokens = [(kind, text) for kind, text in tokens if kind == 'string' or text.strip()]
     names = []
     for n, (kind, text) in enumerate(tokens):
