@@ -550,12 +550,27 @@ def compare_python(spec):
     current = sys.version_info[:3]
     clauses = []
     for clause in spec.split(','):
-        match = re.fullmatch(r'\s*(>=|<=|==|!=|>|<)\s*(\d+(?:\.\d+){0,2})\s*', clause)
+        match = re.fullmatch(r'\s*(>=|<=|==|!=|~=|>|<)\s*([0-9]+(?:\.[0-9]+){0,2})(\.\*)?\s*', clause)
         if not match:
             return None
-        op, version = match.groups()
-        parts = tuple(map(int, version.split('.')))
+        op, version, wildcard = match.groups()
+        try:
+            parts = tuple(map(int, version.split('.')))
+        except ValueError:
+            return None
+        if wildcard:
+            if op not in ('==', '!='):
+                return None
+            matches = current[:len(parts)] == parts
+            clauses.append(matches if op == '==' else not matches)
+            continue
         target = parts + (0,) * (3-len(parts))
+        if op == '~=':
+            if len(parts) < 2:
+                return None
+            # The last specified component may advance within the preceding prefix.
+            clauses.append(current >= target and current[:len(parts) - 1] == parts[:-1])
+            continue
         clauses.append({'>=': current >= target, '<=': current <= target,
                         '>': current > target, '<': current < target,
                         '==': current == target, '!=': current != target}[op])

@@ -129,11 +129,38 @@ class TestSetupDoctor(unittest.TestCase):
         report = self.scan()
         self.assertIn('requirements-include', self.codes(report))
         self.assertTrue(any(f['code']=='python-version' and f['severity']=='error' for f in report['findings']))
-        self.assertIsNone(compare_python('~=3.11'))
+
+    def test_compatible_releases_and_wildcards(self):
+        cases = (
+            ('~=3.11', (3, 10, 9), False),
+            ('~=3.11', (3, 11, 0), True),
+            ('~=3.11', (3, 12, 0), True),
+            ('~=3.11', (4, 0, 0), False),
+            ('~=3.11.2', (3, 11, 1), False),
+            ('~=3.11.2', (3, 11, 2), True),
+            ('~=3.11.2', (3, 11, 9), True),
+            ('~=3.11.2', (3, 12, 0), False),
+            ('==3.12.*', (3, 12, 0), True),
+            ('==3.12.*', (3, 13, 0), False),
+            ('!=3.12.*', (3, 12, 8), False),
+            ('!=3.12.*', (3, 13, 0), True),
+            ('~= 3.11, != 3.12.*', (3, 11, 4), True),
+            ('~= 3.11, != 3.12.*', (3, 12, 4), False),
+        )
+        for spec, current, expected in cases:
+            with self.subTest(spec=spec, current=current), patch('setupdoctor.cli.sys.version_info', current):
+                self.assertIs(compare_python(spec), expected)
+
+    def test_unsupported_python_constraints_remain_unknown(self):
+        for spec in ('~=3', '~=3.11.*', '>=3.*', '==3.*.1', '!=*', '==3.12*', '~=3.11rc1',
+                     '==3.11.post1', '!=3.11+local', '<1, ==3.11.dev1', '==3.12.*,'):
+            with self.subTest(spec=spec):
+                self.assertIsNone(compare_python(spec))
 
     def test_setup_cfg_python_requires(self):
         for value, code, severity in (('>=99', 'python-version', 'error'), ('>=3.11, <4', 'python-version', 'info'),
-                                      ('~=3.11', 'python-version-unknown', 'warning')):
+                                      ('~=3.11', 'python-version', 'info'),
+                                      ('~=3.11rc1', 'python-version-unknown', 'warning')):
             with self.subTest(value=value):
                 self.write('setup.cfg', f'[metadata]\nname = demo\n\n[options]\npython_requires = {value}\n')
                 found = [f for f in self.scan()['findings'] if f['code'] in ('python-version', 'python-version-unknown')]
