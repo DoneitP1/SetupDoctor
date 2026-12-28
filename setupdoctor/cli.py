@@ -207,6 +207,14 @@ class Scan:
             requirement = project.get('requires-python')
             if isinstance(requirement, str):
                 self.python_requirement(requirement, 'pyproject.toml:project.requires-python', 'requires-python')
+            elif 'requires-python' not in project:
+                dependencies = manifest
+                for section in ('tool', 'poetry', 'dependencies'):
+                    dependencies = dependencies.get(section, {}) if isinstance(dependencies, dict) else {}
+                if isinstance(dependencies, dict) and 'python' in dependencies:
+                    self.python_requirement(dependencies['python'],
+                                            'pyproject.toml:tool.poetry.dependencies.python',
+                                            'tool.poetry.dependencies.python')
             if isinstance(project.get('scripts'), dict) and project['scripts']:
                 self.emit('info', 'python-entrypoint', 'Project declares console entry points.', 'pyproject.toml:project.scripts',
                           'Read the declared entry points before invoking them.')
@@ -233,7 +241,7 @@ class Scan:
 
     def python_requirement(self, requirement, evidence, field):
         """Compare the running interpreter with a declared version requirement."""
-        result = compare_python(requirement)
+        result = compare_python(requirement) if isinstance(requirement, str) else None
         if result is False:
             self.emit('error', 'python-version', 'Current SetupDoctor Python does not satisfy a supported version constraint.',
                       evidence, f'Inspect {field} and activate a compatible Python interpreter; rerun SetupDoctor there.')

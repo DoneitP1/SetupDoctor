@@ -106,7 +106,7 @@ The suite runs on Python 3.11, 3.12 and 3.13 in CI. Both bundled examples are in
 
 Nothing in the inspected repository is executed. The scanner has no default subprocess calls, package installs, automatic edits, network access or secret-value validation. PATH checks confirm discoverability, not executable authenticity.
 
-Node version checking is manual. Python uses SetupDoctor's own interpreter and evaluates a conservative numeric subset of PEP 440. It does not install or validate dependency resolution, test service connectivity, interpret complex shell commands or guarantee setup success.
+Node version checking is manual. Python uses SetupDoctor's own interpreter and evaluates a conservative numeric subset of PEP 440. If `project.requires-python` is absent, the same conservative version checker reads the legacy Poetry field `tool.poetry.dependencies.python`; unsupported constraints (such as caret or union syntax) are reported as unknown. It does not install or validate dependency resolution, test service connectivity, interpret complex shell commands or guarantee setup success.
 
 Each project scans up to 400 source files of at most 512 KiB each. Symlinked files/directories and common dependency/cache directories are skipped. Dynamic environment access, framework-specific loading, comments and optional variables can cause incomplete or conservative warnings. Missing example variables are warnings, not proven runtime blockers. The scanner reads recognized local configuration to extract names, but does not report values; review a report before sharing it since names and paths may themselves be sensitive.
 
