@@ -158,6 +158,45 @@ class TestSetupDoctor(unittest.TestCase):
             with self.subTest(spec=spec):
                 self.assertIsNone(compare_python(spec))
 
+    def test_legacy_poetry_python_requires(self):
+        cases = (
+            ('">=3.11, <4"', 'python-version', 'info', 0),
+            ('"<3.0"', 'python-version', 'error', 1),
+            ('"^3.11"', 'python-version-unknown', 'warning', 0),
+            ('">=3.11 || <3"', 'python-version-unknown', 'warning', 0),
+            ('{version = ">=3.11"}', 'python-version-unknown', 'warning', 0),
+            ('""', 'python-version-unknown', 'warning', 0),
+        )
+        for value, code, severity, status in cases:
+            with self.subTest(value=value):
+                self.write('pyproject.toml', '[tool.poetry.dependencies]\npython = ' + value + '\n')
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), patch('subprocess.run', side_effect=AssertionError('unexpected execution')):
+                    self.assertEqual(main([str(self.root), '--json']), status)
+                findings = json.loads(output.getvalue())['findings']
+                found = [(f['code'], f['severity'], f['evidence']) for f in findings
+                         if f['code'] in ('python-version', 'python-version-unknown')]
+                self.assertEqual(found, [(code, severity, 'pyproject.toml:tool.poetry.dependencies.python')])
+
+    def test_legacy_poetry_requirement_only_when_pep621_is_absent(self):
+        for project, severity, evidence in (
+            ('[project]\nname = "demo"\n', 'error', 'pyproject.toml:tool.poetry.dependencies.python'),
+            ('[project]\nrequires-python = ">=3.11"\n', 'info', 'pyproject.toml:project.requires-python'),
+            ('[project]\nrequires-python = "^3.11"\n', 'warning', 'pyproject.toml:project.requires-python'),
+        ):
+            with self.subTest(project=project):
+                self.write('pyproject.toml', project + '\n[tool.poetry.dependencies]\npython = "<3.0"\n')
+                found = [f for f in self.scan()['findings'] if f['code'] in ('python-version', 'python-version-unknown')]
+                self.assertEqual([(f['severity'], f['evidence']) for f in found], [(severity, evidence)])
+
+    def test_legacy_poetry_dependencies_without_python(self):
+        for declaration in ('[tool.poetry.dependencies]\nrequests = "*"\n',
+                            '[tool.poetry]\ndependencies = []\n',
+                            'tool = "invalid shape"\n'):
+            with self.subTest(declaration=declaration):
+                self.write('pyproject.toml', declaration)
+                self.assertFalse({'python-version', 'python-version-unknown'} & self.codes(self.scan()))
+
     def test_setup_cfg_python_requires(self):
         for value, code, severity in (('>=99', 'python-version', 'error'), ('>=3.11, <4', 'python-version', 'info'),
                                       ('~=3.11', 'python-version', 'info'),

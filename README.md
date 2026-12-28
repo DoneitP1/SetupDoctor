@@ -116,7 +116,7 @@ The suite runs on Python 3.11, 3.12 and 3.13 in CI. Both bundled examples are in
 
 Nothing in the inspected repository is executed. The scanner has no default subprocess calls, package installs, automatic edits, network access or secret-value validation. PATH checks confirm discoverability, not executable authenticity.
 
-Node version checking is manual. Python checks use SetupDoctor's own interpreter and a numeric subset of PEP 440 (up to three components). For example, `~=3.11` means `>=3.11,<4`, while `~=3.11.2` means `>=3.11.2,<3.12`. Use `==3.12.*` to match the 3.12 series or `~=3.11, !=3.12.*` to exclude it from the compatible releases. Unsupported clauses, including pre-release, post-release and local versions, make the whole requirement unknown.
+Node version checking is manual. Python checks use SetupDoctor's own interpreter and a numeric subset of PEP 440 (up to three components). For example, `~=3.11` means `>=3.11,<4`, while `~=3.11.2` means `>=3.11.2,<3.12`. Use `==3.12.*` to match the 3.12 series or `~=3.11, !=3.12.*` to exclude it from the compatible releases. Unsupported clauses, including pre-release, post-release and local versions, make the whole requirement unknown. If `project.requires-python` is absent, the same version checker reads the legacy Poetry field `tool.poetry.dependencies.python`; unsupported constraints (such as caret or union syntax) are reported as unknown.
 
 SetupDoctor does not install or validate dependency resolution, test service connectivity, interpret complex shell commands or guarantee setup success.
 
