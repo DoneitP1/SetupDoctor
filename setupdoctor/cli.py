@@ -1,5 +1,6 @@
 """SetupDoctor CLI: inspect configuration without executing project code."""
 import argparse
+import ast
 import configparser
 from dataclasses import asdict, dataclass
 import json
@@ -10,6 +11,7 @@ import shutil
 import stat
 import sys
 import tomllib
+import warnings
 
 from . import __version__
 
@@ -387,6 +389,7 @@ class Scan:
                 self.emit('warning', 'env-not-configured', f'Example key {key} has no recognized local definition.',
                           origin, 'Follow the README to configure it if required; value was neither inspected for validity nor reported.')
         references = {}
+        unparsed = []
         capped = False
         for directory, dirs, files in os.walk(self.root, followlinks=False):
             dirs[:] = sorted(d for d in dirs if d not in EXCLUDED and not d.startswith('.') and not (Path(directory)/d).is_symlink()
@@ -401,6 +404,13 @@ class Scan:
                 self.checked += 1
                 rel = str(path.relative_to(self.root))
                 data = self.read(rel)
+                if data and path.suffix == '.py':
+                    names = python_env_names(data)
+                    if names is None:
+                        unparsed.append(rel)
+                    for key, n in names or ():
+                        references.setdefault(key, f'{rel}:{n}')
+                    continue
                 if data:
                     for n, line in enumerate(data.splitlines(), 1):
                         for match in ENV_REF.finditer(line):
@@ -411,6 +421,12 @@ class Scan:
         if capped:
             self.emit('warning', 'scan-limit', f'Source scan capped at {MAX_FILES} files.', 'source traversal',
                       'Inspect any remaining source directories manually.')
+        if unparsed:
+            count = len(unparsed)
+            self.emit('warning', 'python-syntax',
+                      f'Could not parse {count} Python file{"s" if count != 1 else ""} during the environment scan.',
+                      ', '.join(unparsed[:5]) + (', ...' if len(unparsed) > 5 else ''),
+                      'Review these files manually; they may be invalid or need a different Python version.')
         for key, location in sorted(references.items()):
             if key not in configured and key not in templates:
                 self.emit('warning', 'env-undocumented', f'Source references {key}, not found in examples or recognized local definitions.',
@@ -441,6 +457,45 @@ class Scan:
             'findings': [asdict(f) for f in self.findings],
             'summary': {s: sum(f.severity == s for f in self.findings) for s in ('error', 'warning', 'info')},
         }
+
+
+def python_env_names(source):
+    """Return literal environment names in source order, or None for unparseable Python."""
+    try:
+        with warnings.catch_warnings():
+            # Syntax warnings may print project source lines to stderr.
+            warnings.simplefilter('ignore')
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+    imports_getenv = any(
+        isinstance(node, ast.ImportFrom) and node.module == 'os' and node.level == 0
+        and any(item.name == 'getenv' and item.asname is None for item in node.names)
+        for node in ast.walk(tree))
+
+    def os_attr(expr, name):
+        return (isinstance(expr, ast.Attribute) and expr.attr == name
+                and isinstance(expr.value, ast.Name) and expr.value.id == 'os')
+
+    def is_getter(func):
+        return (os_attr(func, 'getenv')
+                or (isinstance(func, ast.Attribute) and func.attr == 'get' and os_attr(func.value, 'environ'))
+                or (imports_getenv and isinstance(func, ast.Name) and func.id == 'getenv'))
+
+    names = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args and is_getter(node.func):
+            key = node.args[0]
+        elif isinstance(node, ast.Subscript) and os_attr(node.value, 'environ'):
+            key = node.slice
+        else:
+            continue
+        if (isinstance(key, ast.Constant) and isinstance(key.value, str)
+                and re.fullmatch(r'[A-Za-z_]\w*', key.value, re.ASCII)):
+            names.append((key.value, node.lineno))
+    # ast.walk can visit a later top-level call before an earlier nested one.
+    return sorted(names, key=lambda item: item[1])
 
 
 def discover_projects(root):

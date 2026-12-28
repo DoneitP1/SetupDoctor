@@ -120,7 +120,16 @@ Node version checking is manual. Python checks use SetupDoctor's own interpreter
 
 SetupDoctor does not install or validate dependency resolution, test service connectivity, interpret complex shell commands or guarantee setup success.
 
-Each project scans up to 400 source files of at most 512 KiB each. Symlinked files/directories and common dependency/cache directories are skipped. Dynamic environment access, framework-specific loading, comments and optional variables can cause incomplete or conservative warnings. Missing example variables are warnings, not proven runtime blockers. The scanner reads recognized local configuration to extract names, but does not report values; review a report before sharing it since names and paths may themselves be sensitive.
+Each project scans up to 400 source files of at most 512 KiB each. Symlinked files/directories and common dependency/cache directories are skipped.
+
+SetupDoctor parses Python with the standard `ast` module and ignores comments and docstrings.
+It recognizes literal names in `os.getenv("KEY")`, `os.environ.get("KEY")`, `os.environ["KEY"]`
+and bare `getenv("KEY")` when the file contains `from os import getenv`.
+It does not resolve aliases, shadowing or dynamic keys. Files that the current interpreter cannot parse
+are skipped with one `python-syntax` warning per project listing up to five paths.
+JavaScript and TypeScript still use line-based matching, which can pick up comments.
+
+Framework-specific loading and optional variables can cause incomplete or conservative warnings. Missing example variables are warnings, not proven runtime blockers. The scanner reads recognized local configuration to extract names, but does not report values. Review a report before sharing it since names and paths may themselves be sensitive.
 
 ## Contributing
 

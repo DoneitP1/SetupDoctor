@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import warnings
 
 from setupdoctor import __version__
 from setupdoctor.cli import Scan, compare_python, main, scan_workspace
@@ -208,6 +209,78 @@ class TestSetupDoctor(unittest.TestCase):
         self.assertNotIn('example_secret_literal', report)
         self.assertNotIn('definitely-not-a-real-secret', report)
         self.assertNotIn('SD_DEFINED_TOKEN', report)
+
+    def assert_undocumented(self, report, expected):
+        self.assertCountEqual(
+            [(f['message'], f['evidence']) for f in report['findings'] if f['code'] == 'env-undocumented'],
+            [(f'Source references {key}, not found in examples or recognized local definitions.', evidence)
+             for key, evidence in expected])
+
+    def test_python_env_references_use_syntax(self):
+        self.write('app.py', (
+            '"""Example: os.getenv("SD_MODULE_DOC")"""\n'
+            'import os\n'
+            'from os import getenv\n'
+            'a = getenv("SD_IMPORTED")\n'
+            'b = os.getenv("SD_GETENV", "sd-private-default")\n'
+            'c = os.environ.get("SD_GET")\n'
+            'd = os.environ["SD_ITEM"]\n'
+            '# os.getenv("SD_COMMENT_ONLY")\n'
+            'e = 1  # os.environ["SD_TRAILING_COMMENT"]\n'
+            'def f():\n'
+            '    """os.environ.get("SD_FUNCTION_DOC")"""\n'
+            '    return os.getenv(\n'
+            '        "SD_SPLIT",\n'
+            '    )\n'
+            'g = os.getenv("SD_" + a), os.getenv(a), os.getenv(), os.environ["not a name"]\n'
+            'h = os.getenv("SD_SPLIT")\n'
+        ))
+        report = self.scan()
+        self.assert_undocumented(report, {
+            ('SD_IMPORTED', 'app.py:4'), ('SD_GETENV', 'app.py:5'), ('SD_GET', 'app.py:6'),
+            ('SD_ITEM', 'app.py:7'), ('SD_SPLIT', 'app.py:12')})
+        self.assertNotIn('python-syntax', self.codes(report))
+        self.assertNotIn('sd-private-default', json.dumps(report))
+
+    def test_bare_getenv_requires_import_from_os(self):
+        self.write('local.py', 'def getenv(name): pass\ngetenv("SD_LOCAL")\n')
+        self.write('other.py', 'from settings import getenv\ngetenv("SD_OTHER")\n')
+        self.assert_undocumented(self.scan(), [])
+
+    def test_unparsed_python_is_reported_once_without_content(self):
+        for n in range(7):
+            self.write(f'bad{n}.py', 'print "sd-private-text"\nos.getenv("SD_SKIP")\n')
+        self.write('null.py', '\x00')
+        self.write('good.py', 'import os\nos.getenv("SD_GOOD")\n')
+        report = self.scan()
+        self.assertEqual([(f['severity'], f['message'], f['evidence']) for f in report['findings']
+                          if f['code'] == 'python-syntax'],
+                         [('warning', 'Could not parse 8 Python files during the environment scan.',
+                           'bad0.py, bad1.py, bad2.py, bad3.py, bad4.py, ...')])
+        self.assert_undocumented(report, {('SD_GOOD', 'good.py:2')})
+        self.assertNotIn('sd-private-text', json.dumps(report))
+
+    def test_python_syntax_warnings_do_not_echo_source(self):
+        self.write('app.py', 'import os\nx = "sd-private-text\\d"\nos.getenv("SD_ESCAPE")\n')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            report = self.scan()
+        self.assertEqual(caught, [])
+        self.assert_undocumented(report, {('SD_ESCAPE', 'app.py:3')})
+
+    def test_python_scan_preserves_size_and_count_limits_and_js_references(self):
+        self.write('a.py', 'os.getenv("SD_LARGE")\n' + '#' * 100)
+        self.write('b.py', 'from os import getenv\ngetenv("SD_IN_LIMIT")\n')
+        self.write('c.js', 'const x = process.env.SD_JS;\n')
+        self.write('d.ts', 'const y = process.env["SD_TS"];\n')
+        self.write('e.py', 'os.getenv("SD_OVER_LIMIT")\n')
+        with patch('setupdoctor.cli.MAX_FILE', 100), patch('setupdoctor.cli.MAX_FILES', 4):
+            report = self.scan()
+        self.assertEqual(report['source_files_examined'], 4)
+        self.assertIn('file-limit', self.codes(report))
+        self.assertIn('scan-limit', self.codes(report))
+        self.assertNotIn('python-syntax', self.codes(report))
+        self.assert_undocumented(report, {('SD_IN_LIMIT', 'b.py:2'), ('SD_JS', 'c.js:1'), ('SD_TS', 'd.ts:1')})
 
     def test_env_dist_recognized_as_example_template(self):
         self.write('.env.example', 'SD_DUP_TOKEN=example_val\n')
