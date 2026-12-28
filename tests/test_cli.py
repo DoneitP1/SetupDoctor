@@ -348,6 +348,74 @@ class TestSetupDoctor(unittest.TestCase):
         self.assertNotIn('dist_defined_secret_literal', raw)
         self.assertNotIn('local_defined_secret_literal', raw)
 
+    def test_vite_import_meta_env_references(self):
+        self.write('.env.example', 'VITE_EXAMPLE_URL=https://example.invalid\n')
+        self.write('.env', 'VITE_LOCAL=not-a-real-secret\n')
+        self.write('app.ts', (
+            "const a = import.meta.env.VITE_DOT\n"                               # 1: found
+            "const b = import.meta.env['VITE_BRACKET']\n"                        # 2: found
+            'const c = import.meta.env["VITE_QUOTED"]\n'                         # 3: found
+            "const d = import.meta.env.VITE_EXAMPLE_URL\n"                       # 4: documented
+            "const e = import.meta.env[name]\n"                                  # 5: dynamic key
+            "const f = import.meta.env.MODE\n"                                   # 6: Vite built-in
+            "const g = import.meta.env['BASE_URL']\n"                            # 7: Vite built-in
+            "// import.meta.env.VITE_LINE_COMMENT\n"                             # 8: comment
+            "const h = import.meta.env.VITE_BEFORE // import.meta.env.VITE_AFTER\n"  # 9: code, then comment
+            "/* import.meta.env.VITE_BLOCK */ const i = import.meta.env.VITE_AFTER_BLOCK\n"  # 10
+            "/*\n"                                                               # 11: block comment
+            "import.meta.env.VITE_IN_BLOCK\n"                                    # 12: block comment
+            "*/\n"
+            "const j = 'import.meta.env.VITE_IN_STRING'\n"                       # 14: string
+            'const k = "import.meta.env.VITE_IN_STRING"\n'                       # 15: string
+            "const l = `import.meta.env.VITE_IN_TEMPLATE`\n"                     # 16: template text
+            "const m = `${import.meta.env.VITE_INTERPOLATED}/x`\n"               # 17: found in ${}
+            "const n = import.meta.env.VITE_LOCAL\n"                             # 18: configured
+            "const o = import.meta.env['VITE_' + suffix]\n"                      # 19: computed key
+            'const p = "import.meta.env[\'VITE_IN_STRING\']"\n'                  # 20: string
+            'const q = "https://example.invalid/x"; fetch(import.meta.env.VITE_AFTER_URL)\n'  # 21: found
+            "const r = /['\"]/   // a quote inside a regular expression\n"           # 22: ends with the line
+            "const s = import.meta.env.VITE_AFTER_REGEX\n"                     # 23: found
+        ))
+        self.write('tool.py', '# import.meta.env.VITE_IN_PYTHON_COMMENT\n')
+        with patch('subprocess.run', side_effect=AssertionError('unexpected execution')):
+            report = self.scan()
+        undocumented = sorted((f['message'], f['evidence']) for f in report['findings'] if f['code'] == 'env-undocumented')
+        self.assertEqual(undocumented, sorted(
+            (f'Source references {key}, not found in examples or recognized local definitions.', f'app.ts:{line}')
+            for key, line in (('VITE_DOT', 1), ('VITE_BRACKET', 2), ('VITE_QUOTED', 3), ('VITE_BEFORE', 9),
+                              ('VITE_AFTER_BLOCK', 10), ('VITE_INTERPOLATED', 17), ('VITE_AFTER_URL', 21),
+                              ('VITE_AFTER_REGEX', 23))))
+        # Only names are reported, never a value.
+        raw = json.dumps(report)
+        self.assertNotIn('not-a-real-secret', raw)
+        self.assertNotIn('https://example.invalid', raw)
+
+    def test_vite_tokenizer_handles_line_continuations_and_nested_braces(self):
+        self.write('app.ts', (
+            'const continued = "text \\\n'                                       # 1: string continues
+            'import.meta.env.VITE_NOT_CODE";\n'                                  # 2: still in the string
+            'const nested = `${({x: 1}).x + import.meta.env.VITE_NESTED}`;\n'    # 3: found in ${}
+            'const bracket = import.meta.env[ /* comment */ "VITE_COMMENTED"];\n'  # 4: found
+        ))
+        with patch('subprocess.run', side_effect=AssertionError('unexpected execution')):
+            report = self.scan()
+        undocumented = sorted((f['message'], f['evidence']) for f in report['findings'] if f['code'] == 'env-undocumented')
+        self.assertEqual(undocumented, sorted(
+            (f'Source references {key}, not found in examples or recognized local definitions.', f'app.ts:{line}')
+            for key, line in (('VITE_NESTED', 3), ('VITE_COMMENTED', 4))))
+
+    def test_vite_computed_template_key_is_not_read(self):
+        self.write('app.ts', (
+            "const computed = import.meta.env[`VITE_TEST${''}`];\n"              # 1: interpolated, not read
+            "const plain = import.meta.env[`VITE_PLAIN`];\n"                      # 2: literal, found
+            "const suffix = import.meta.env[`VITE_${kind}`];\n"                   # 3: interpolated, not read
+        ))
+        with patch('subprocess.run', side_effect=AssertionError('unexpected execution')):
+            report = self.scan()
+        undocumented = sorted((f['message'], f['evidence']) for f in report['findings'] if f['code'] == 'env-undocumented')
+        self.assertEqual(undocumented, [
+            ('Source references VITE_PLAIN, not found in examples or recognized local definitions.', 'app.ts:2')])
+
     def test_project_code_never_executed(self):
         self.write('package.json', '{"scripts":{"dev":"touch DO_NOT_CREATE"}}')
         self.write('setup.py', 'from pathlib import Path; Path("DO_NOT_CREATE").touch()')

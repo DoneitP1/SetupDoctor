@@ -32,6 +32,12 @@ ENV_REF = re.compile(
     r"""\bos\.(?:getenv\(|environ\.get\(|environ\[)\s*['"]([A-Za-z_]\w*)['"]""",
     re.ASCII,
 )
+JS_SUFFIXES = {'.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'}
+# Vite exposes import.meta.env. Its five documented built-ins are not project settings.
+VITE_DOT = re.compile(r"\bimport\.meta\.env\.([A-Za-z_]\w*)", re.ASCII)
+VITE_BRACKET = re.compile(r"\bimport\.meta\.env\s*\[\s*\Z", re.ASCII)
+VITE_BUILT_INS = {'BASE_URL', 'MODE', 'DEV', 'PROD', 'SSR'}
+NAME = re.compile(r"[A-Za-z_]\w*\Z", re.ASCII)
 TOOL_NAMES = ('python', 'node', 'npm', 'pnpm', 'yarn', 'bun', 'uv', 'poetry', 'pipenv', 'docker')
 PINS = {'package-lock.json': 'npm', 'npm-shrinkwrap.json': 'npm',
         'pnpm-lock.yaml': 'pnpm', 'yarn.lock': 'yarn', 'bun.lock': 'bun',
@@ -420,10 +426,16 @@ class Scan:
                         references.setdefault(key, f'{rel}:{n}')
                     continue
                 if data:
+                    vite = path.suffix in JS_SUFFIXES
+                    open_tokens = []
                     for n, line in enumerate(data.splitlines(), 1):
                         for match in ENV_REF.finditer(line):
                             key = next(g for g in match.groups() if g)
                             references.setdefault(key, f'{rel}:{n}')
+                        if vite:
+                            for key in vite_names(js_tokens(line, open_tokens)):
+                                if key not in VITE_BUILT_INS:
+                                    references.setdefault(key, f'{rel}:{n}')
             if capped:
                 break
         if capped:
@@ -441,7 +453,7 @@ class Scan:
                           location, 'Determine whether optional or required; if required, document its name in an example file.')
         self.emit('info', 'env-scope', 'Environment check is name-only; it does not validate secret values or app loading.',
                   'environment names / standard .env files / static source patterns',
-                  'Custom config loaders, aliases, dynamic references and service connectivity require manual review.')
+                  'Custom config loaders, aliases, dynamic references, regular-expression literals and service connectivity require manual review.')
 
     def result(self):
         node = self.node()
@@ -643,6 +655,93 @@ def scan_workspace(root):
             'scope': 'bounded workspace manifest discovery; per-project source scans',
             'projects': projects, 'workspace_findings': findings,
             'summary': summary, 'discovery_capped': capped}
+
+def js_tokens(line, open_tokens):
+    """One JS/TS line as ('code', text) and ('string', text) tokens; comments are dropped.
+    The `${...}` of a template literal is code again. `open_tokens` carries an unclosed block
+    comment, string continued by a trailing backslash, or template literal over to the next line.
+    Each `${...}` entry also counts the braces opened inside it, so an object literal does not
+    end the expression. The text of a template literal that interpolates anything is
+    ('computed', text) rather than ('string', text): only part of the key is known then."""
+    tokens = []
+    start = 0
+    i = 0
+    while i < len(line):
+        c, pair = line[i], line[i:i + 2]
+        top = open_tokens[-1] if open_tokens else None
+        if top == '/*':
+            end = line.find('*/', i)
+            if end < 0:
+                start = len(line)
+                break
+            open_tokens.pop()
+            i = start = end + 2
+            continue
+        in_text = isinstance(top, str) and top in ('"', "'", '`', '`+')
+        if in_text and c == '\\':
+            # A backslash escapes the next character.
+            i += 2
+        elif in_text and (c == top or (top == '`+' and c == '`')):
+            open_tokens.pop()
+            tokens.append(('computed' if top == '`+' else 'string', line[start:i]))
+            i = start = i + 1
+        elif in_text and top in ('`', '`+') and pair == '${':
+            # Interpolation: the text before it is only part of the key.
+            tokens.append(('computed', line[start:i]))
+            open_tokens.append(['${', 0])
+            i = start = i + 2
+        elif not in_text and pair == '/*':
+            tokens.append(('code', line[start:i]))
+            open_tokens.append('/*')
+            i = start = i + 2
+        elif not in_text and pair == '//':
+            break
+        elif not in_text and c in '"\'`':
+            tokens.append(('code', line[start:i]))
+            open_tokens.append(c)
+            i = start = i + 1
+        elif not in_text and isinstance(top, list):
+            if c == '{':
+                top[1] += 1
+            elif c == '}':
+                if top[1]:
+                    top[1] -= 1
+                else:
+                    tokens.append(('code', line[start:i]))
+                    open_tokens.pop()
+                    if open_tokens and open_tokens[-1] == '`':
+                        open_tokens[-1] = '`+'
+                    start = i + 1
+            i += 1
+        else:
+            i += 1
+    top = open_tokens[-1] if open_tokens else None
+    kind = 'computed' if top == '`+' else ('string' if top in ('"', "'", '`') else 'code')
+    # A quoted string cannot span lines unless a backslash continues it.
+    if isinstance(top, str) and top in ('"', "'") and i <= len(line):
+        open_tokens.pop()
+    tokens.append((kind, line[start:i]))
+    return [token for token in tokens if token[1]]
+
+
+def vite_names(tokens):
+    """The names that import.meta.env reads in one line: `.NAME` in code, or a string
+    directly inside `env[...]`. A key that is computed is not read: neither an expression
+    nor a template literal that interpolates anything (`env[`NAME${x}`]`). Whitespace-only
+    code tokens are skipped, so a comment between the bracket and the key is harmless."""
+    tokens = [(kind, text) for kind, text in tokens if kind == 'string' or text.strip()]
+    names = []
+    for n, (kind, text) in enumerate(tokens):
+        if kind != 'code':
+            continue
+        names.extend(VITE_DOT.findall(text))
+        after = tokens[n + 1:n + 3]
+        if (VITE_BRACKET.search(text) and len(after) == 2 and after[0][0] == 'string'
+                and after[1][0] == 'code' and after[1][1].lstrip().startswith(']')
+                and NAME.fullmatch(after[0][1])):
+            names.append(after[0][1])
+    return names
+
 
 def compare_python(spec):
     """Evaluate only simple numeric comma-separated comparisons; otherwise unknown."""
