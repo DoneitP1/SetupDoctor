@@ -34,6 +34,67 @@ class TestSetupDoctor(unittest.TestCase):
         self.assertIn('node-entrypoints', self.codes(report))
         self.assertGreater(report['summary']['error'], 0)
 
+    def manager_findings(self, report):
+        return [f for f in report['findings'] if f['code'] in ('tool-present', 'tool-missing')
+                and f['evidence'] == 'package.json / lockfile']
+
+    def test_invalid_package_manager_does_not_default_to_npm(self):
+        declarations = ('pmpm@9', 'npm', 'npm@', 'npm@  ', 'npm@9 extra', '', None, 9, [], {},
+                        'unknown@PRIVATE_VALUE')
+        for value in declarations:
+            with self.subTest(value=value):
+                self.write('package.json', json.dumps({'packageManager': value}))
+                out = io.StringIO()
+                with patch('setupdoctor.cli.shutil.which', return_value='/bin/tool'), contextlib.redirect_stdout(out):
+                    status = main([str(self.root), '--json'])
+                report = json.loads(out.getvalue())
+                self.assertEqual(status, 1)
+                invalid = [f for f in report['findings'] if f['code'] == 'node-manager-invalid']
+                self.assertEqual(len(invalid), 1)
+                self.assertEqual(invalid[0]['evidence'], 'package.json:packageManager')
+                self.assertEqual(invalid[0]['severity'], 'error')
+                self.assertEqual(self.manager_findings(report), [])
+                self.assertNotIn('PRIVATE_VALUE', out.getvalue())
+
+    def test_valid_package_manager_is_preserved(self):
+        for value in ('npm@10', 'pnpm@9.0.0', 'yarn@4.1.0+sha224.hash', 'bun@1.1.0'):
+            with self.subTest(value=value):
+                self.write('package.json', json.dumps({'packageManager': value}))
+                with patch('setupdoctor.cli.shutil.which', return_value='/bin/tool'):
+                    report = self.scan()
+                self.assertNotIn('node-manager-invalid', self.codes(report))
+                self.assertEqual(len(self.manager_findings(report)), 1)
+                self.assertTrue(self.manager_findings(report)[0]['message'].startswith(value.split('@')[0]+' '))
+
+    def test_absent_package_manager_defaults_to_npm(self):
+        self.write('package.json', '{}')
+        with patch('setupdoctor.cli.shutil.which', return_value='/bin/tool'):
+            report = self.scan()
+        self.assertNotIn('node-manager-invalid', self.codes(report))
+        self.assertEqual(len(self.manager_findings(report)), 1)
+        self.assertTrue(self.manager_findings(report)[0]['message'].startswith('npm '))
+
+    def test_invalid_package_manager_preserves_lockfile_evidence(self):
+        self.write('package.json', '{"packageManager":"pmpm@9"}')
+        self.write('pnpm-lock.yaml', '')
+        with patch('setupdoctor.cli.shutil.which', return_value='/bin/tool'):
+            report = self.scan()
+        self.assertIn('node-manager-invalid', self.codes(report))
+        self.assertNotIn('node-lock-missing', self.codes(report))
+        self.assertEqual(len(self.manager_findings(report)), 1)
+        self.assertTrue(self.manager_findings(report)[0]['message'].startswith('pnpm '))
+
+    def test_invalid_workspace_manager_preserves_inherited_lockfile(self):
+        self.write('package.json', '{"workspaces":["apps/*"]}')
+        self.write('yarn.lock', '')
+        self.write('apps/web/package.json', '{"packageManager":null}')
+        with patch('setupdoctor.cli.shutil.which', return_value='/bin/tool'):
+            report = scan_workspace(self.root)['projects'][1]
+        self.assertIn('node-manager-invalid', self.codes(report))
+        self.assertIn('node-lock-inherited', self.codes(report))
+        self.assertEqual(len(self.manager_findings(report)), 1)
+        self.assertTrue(self.manager_findings(report)[0]['message'].startswith('yarn '))
+
     def test_node_version_pins(self):
         self.write('package.json', '{}')
         self.write('.nvmrc', '  v18.20.0\n')
@@ -68,7 +129,33 @@ class TestSetupDoctor(unittest.TestCase):
         report = self.scan()
         self.assertIn('requirements-include', self.codes(report))
         self.assertTrue(any(f['code']=='python-version' and f['severity']=='error' for f in report['findings']))
-        self.assertIsNone(compare_python('~=3.11'))
+
+    def test_compatible_releases_and_wildcards(self):
+        cases = (
+            ('~=3.11', (3, 10, 9), False),
+            ('~=3.11', (3, 11, 0), True),
+            ('~=3.11', (3, 12, 0), True),
+            ('~=3.11', (4, 0, 0), False),
+            ('~=3.11.2', (3, 11, 1), False),
+            ('~=3.11.2', (3, 11, 2), True),
+            ('~=3.11.2', (3, 11, 9), True),
+            ('~=3.11.2', (3, 12, 0), False),
+            ('==3.12.*', (3, 12, 0), True),
+            ('==3.12.*', (3, 13, 0), False),
+            ('!=3.12.*', (3, 12, 8), False),
+            ('!=3.12.*', (3, 13, 0), True),
+            ('~= 3.11, != 3.12.*', (3, 11, 4), True),
+            ('~= 3.11, != 3.12.*', (3, 12, 4), False),
+        )
+        for spec, current, expected in cases:
+            with self.subTest(spec=spec, current=current), patch('setupdoctor.cli.sys.version_info', current):
+                self.assertIs(compare_python(spec), expected)
+
+    def test_unsupported_python_constraints_remain_unknown(self):
+        for spec in ('~=3', '~=3.11.*', '>=3.*', '==3.*.1', '!=*', '==3.12*', '~=3.11rc1',
+                     '==3.11.post1', '!=3.11+local', '<1, ==3.11.dev1', '==3.12.*,'):
+            with self.subTest(spec=spec):
+                self.assertIsNone(compare_python(spec))
 
     def test_legacy_poetry_python_requires(self):
         cases = (
@@ -111,7 +198,8 @@ class TestSetupDoctor(unittest.TestCase):
 
     def test_setup_cfg_python_requires(self):
         for value, code, severity in (('>=99', 'python-version', 'error'), ('>=3.11, <4', 'python-version', 'info'),
-                                      ('~=3.11', 'python-version-unknown', 'warning')):
+                                      ('~=3.11', 'python-version', 'info'),
+                                      ('~=3.11rc1', 'python-version-unknown', 'warning')):
             with self.subTest(value=value):
                 self.write('setup.cfg', f'[metadata]\nname = demo\n\n[options]\npython_requires = {value}\n')
                 found = [f for f in self.scan()['findings'] if f['code'] in ('python-version', 'python-version-unknown')]

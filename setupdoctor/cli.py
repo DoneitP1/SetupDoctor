@@ -139,9 +139,17 @@ class Scan:
             return True
         self.need('node', 'package.json')
         detected = {manager for name, manager in PINS.items() if self.exists(name)}
-        declared = manifest.get('packageManager', '')
-        declared_manager = next((m for m in ('npm', 'pnpm', 'yarn', 'bun')
-                                 if isinstance(declared, str) and declared.startswith(m+'@')), None)
+        declared = manifest.get('packageManager')
+        declared_manager = None
+        if 'packageManager' in manifest:
+            # Recognize a manager and nonempty version; do not evaluate the version.
+            match = re.fullmatch(r'(npm|pnpm|yarn|bun)@\S+', declared) if isinstance(declared, str) else None
+            if match:
+                declared_manager = match.group(1)
+            else:
+                self.emit('error', 'node-manager-invalid', 'Malformed or unsupported package manager declaration.',
+                          'package.json:packageManager',
+                          'Use npm, pnpm, yarn or bun with a version (manager@version); confirm the intended manager.')
         if len(detected) > 1:
             self.emit('warning', 'node-lock-conflict', 'Multiple package manager lockfile formats exist.',
                       ', '.join(name for name in PINS if self.exists(name)),
@@ -155,7 +163,13 @@ class Scan:
             self.emit('error', 'workspace-manager-mismatch', 'Workspace member uses a different manager than the root lockfile.',
                       'package.json:packageManager; workspace root lockfile',
                       'Confirm the member and workspace root use the same package manager.')
-        effective = declared_manager or (next(iter(detected)) if len(detected) == 1 else inherited or 'npm' if not detected else None)
+        effective = declared_manager
+        if not effective and len(detected) == 1:
+            effective = next(iter(detected))
+        elif not effective and not detected:
+            effective = inherited
+            if not effective and 'packageManager' not in manifest:
+                effective = 'npm'
         if effective:
             self.need(effective, 'package.json / lockfile')
         if not detected and self.shared_node_lock:
@@ -544,12 +558,27 @@ def compare_python(spec):
     current = sys.version_info[:3]
     clauses = []
     for clause in spec.split(','):
-        match = re.fullmatch(r'\s*(>=|<=|==|!=|>|<)\s*(\d+(?:\.\d+){0,2})\s*', clause)
+        match = re.fullmatch(r'\s*(>=|<=|==|!=|~=|>|<)\s*([0-9]+(?:\.[0-9]+){0,2})(\.\*)?\s*', clause)
         if not match:
             return None
-        op, version = match.groups()
-        parts = tuple(map(int, version.split('.')))
+        op, version, wildcard = match.groups()
+        try:
+            parts = tuple(map(int, version.split('.')))
+        except ValueError:
+            return None
+        if wildcard:
+            if op not in ('==', '!='):
+                return None
+            matches = current[:len(parts)] == parts
+            clauses.append(matches if op == '==' else not matches)
+            continue
         target = parts + (0,) * (3-len(parts))
+        if op == '~=':
+            if len(parts) < 2:
+                return None
+            # The last specified component may advance within the preceding prefix.
+            clauses.append(current >= target and current[:len(parts) - 1] == parts[:-1])
+            continue
         clauses.append({'>=': current >= target, '<=': current <= target,
                         '>': current > target, '<': current < target,
                         '==': current == target, '!=': current != target}[op])
