@@ -7,7 +7,7 @@
 A dependency-free, local-first preflight CLI for Python, Node.js and monorepo checkouts. Diagnose missing tools, incompatible Python versions, package-manager/lockfile mismatches, missing or circular local requirements includes and undocumented environment variables — without installing anything or executing the project.
 
 ```text
-SetupDoctor | local, read-only | Python + Node
+SetupDoctor 0.3.0 | local, read-only | Python + Node
 No project commands executed. Environment names only.
 
 [ERROR  ] Declared package manager conflicts with lockfile format.
@@ -43,13 +43,15 @@ python -m setupdoctor /path/to/monorepo --workspace
 
 Optional local install: `python -m pip install .`, then use `setupdoctor PATH`.
 
+Use `python -m setupdoctor --version` (or `setupdoctor --version` after installation) to identify the tool version without scanning a project. JSON reports include the SetupDoctor package version and Python interpreter version in both single-project and workspace modes.
+
 The scanner makes no network requests, uses no telemetry, and does not run project commands. Cloning and installing SetupDoctor itself are separate setup operations.
 
 ## What it checks
 
 | Checkout | Evidence SetupDoctor inspects |
 | --- | --- |
-| Python | `pyproject.toml`, `requirements.txt`, `setup.py`, `setup.cfg`; supported Python version constraints; uv/Poetry lockfiles; nested requirements/constraint includes (missing paths and cycles); declared console entry points |
+| Python | `pyproject.toml`, `requirements.txt`, `setup.py`, `setup.cfg`; supported Python version constraints; uv/Poetry lockfiles; Pipenv `Pipfile` and `Pipfile.lock`; nested requirements/constraint includes (missing paths and cycles); declared console entry points |
 | Node.js | `package.json`, npm/pnpm/Yarn/Bun lockfiles and declared manager; runtime discoverability on PATH; version declarations; dev/start/build/test script names |
 | Monorepo | Nested Python and Node projects; recognized workspace membership; inherited root lockfiles; conflicting package managers |
 | Environment | Names in local `.env` files, example files, inherited environment and static source references. No secret values are reported. |
@@ -98,7 +100,7 @@ the exit status, so the same threshold works with text and JSON reports.
 python -m unittest discover -s tests -v
 ```
 
-Verified locally on Python 3.12.16: 19 unit tests passed. Both bundled examples are intentionally broken and exit 1. The test suite includes regression checks for secret-value suppression, no execution of project code, symlink exclusions, workspace discovery, manifest/lockfile mismatches and recursive requirements checks.
+The suite runs on Python 3.11, 3.12 and 3.13 in CI. Both bundled examples are intentionally broken and exit 1. The test suite includes regression checks for secret-value suppression, no execution of project code, symlink exclusions, workspace discovery, manifest/lockfile mismatches and recursive requirements checks.
 
 ## Safety and limitations
 

@@ -1,5 +1,6 @@
 """SetupDoctor CLI: inspect configuration without executing project code."""
 import argparse
+import configparser
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -10,6 +11,8 @@ import stat
 import sys
 import tomllib
 
+from . import __version__
+
 MAX_FILE = 512 * 1024
 MAX_FILES = 400
 MAX_PROJECTS = 40
@@ -17,7 +20,7 @@ MAX_DISCOVERY_DIRS = 1000
 MAX_DISCOVERY_DEPTH = 4
 MAX_REQUIREMENTS_FILES = 100
 MAX_REQUIREMENTS_DEPTH = 10
-PROJECT_MANIFESTS = {'package.json', 'pyproject.toml', 'requirements.txt', 'setup.py', 'setup.cfg'}
+PROJECT_MANIFESTS = {'package.json', 'pyproject.toml', 'requirements.txt', 'setup.py', 'setup.cfg', 'Pipfile', 'Pipfile.lock'}
 EXCLUDED = {'.git', '.venv', 'venv', 'node_modules', 'dist', 'build', '.next',
             '__pycache__', '.pytest_cache', '.mypy_cache', 'vendor', 'coverage'}
 SOURCE_SUFFIXES = {'.py', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'}
@@ -33,7 +36,7 @@ VITE_DOT = re.compile(r"\bimport\.meta\.env\.([A-Za-z_]\w*)", re.ASCII)
 VITE_BRACKET = re.compile(r"\bimport\.meta\.env\s*\[\s*\Z", re.ASCII)
 VITE_BUILT_INS = {'BASE_URL', 'MODE', 'DEV', 'PROD', 'SSR'}
 NAME = re.compile(r"[A-Za-z_]\w*\Z", re.ASCII)
-TOOL_NAMES = ('python', 'node', 'npm', 'pnpm', 'yarn', 'bun', 'uv', 'poetry', 'docker')
+TOOL_NAMES = ('python', 'node', 'npm', 'pnpm', 'yarn', 'bun', 'uv', 'poetry', 'pipenv', 'docker')
 PINS = {'package-lock.json': 'npm', 'npm-shrinkwrap.json': 'npm',
         'pnpm-lock.yaml': 'pnpm', 'yarn.lock': 'yarn', 'bun.lock': 'bun',
         'bun.lockb': 'bun'}
@@ -197,7 +200,7 @@ class Scan:
         return True
 
     def python(self):
-        files = [name for name in ('pyproject.toml', 'requirements.txt', 'setup.py', 'setup.cfg') if self.exists(name)]
+        files = [name for name in ('pyproject.toml', 'requirements.txt', 'setup.py', 'setup.cfg', 'Pipfile', 'Pipfile.lock') if self.exists(name)]
         if not files:
             return False
         self.emit('info', 'tool-present', 'SetupDoctor is running on a Python interpreter.',
@@ -209,21 +212,12 @@ class Scan:
                 project = {}
             requirement = project.get('requires-python')
             if isinstance(requirement, str):
-                result = compare_python(requirement)
-                if result is False:
-                    self.emit('error', 'python-version', 'Current SetupDoctor Python does not satisfy a supported version constraint.',
-                              'pyproject.toml:project.requires-python',
-                              'Inspect requires-python and activate a compatible Python interpreter; rerun SetupDoctor there.')
-                elif result is True:
-                    self.emit('info', 'python-version', 'Current SetupDoctor Python satisfies the supported version constraints.',
-                              'pyproject.toml:project.requires-python', 'Use this interpreter for local setup.')
-                else:
-                    self.emit('warning', 'python-version-unknown', 'Complex Python version requirement was not evaluated.',
-                              'pyproject.toml:project.requires-python',
-                              'Compare python --version with the declared requirement manually.')
+                self.python_requirement(requirement, 'pyproject.toml:project.requires-python', 'requires-python')
             if isinstance(project.get('scripts'), dict) and project['scripts']:
                 self.emit('info', 'python-entrypoint', 'Project declares console entry points.', 'pyproject.toml:project.scripts',
                           'Read the declared entry points before invoking them.')
+        if 'setup.cfg' in files:
+            self.setup_cfg_requirement()
         pins = [name for name in PY_PINS if self.exists(name)]
         if len(pins) > 1:
             self.emit('warning', 'python-lock-conflict', 'Multiple Python lockfile formats exist.', ', '.join(pins),
@@ -232,7 +226,46 @@ class Scan:
             self.need(PY_PINS[pins[0]], pins[0])
         if self.exists('requirements.txt'):
             self.requirements_includes()
+        if self.exists('Pipfile') or self.exists('Pipfile.lock'):
+            evidence = 'Pipfile' if self.exists('Pipfile') else 'Pipfile.lock'
+            self.need('pipenv', evidence)
+            if self.exists('Pipfile') and not self.exists('Pipfile.lock'):
+                self.emit('warning', 'pipenv-lock-missing', 'Pipfile found but Pipfile.lock is missing.',
+                          'Pipfile', 'If this project uses Pipenv, confirm whether a lockfile is expected.')
+            elif self.exists('Pipfile.lock'):
+                self.emit('info', 'pipenv-lock-present', 'Pipenv lockfile is present; lock contents were not parsed.',
+                          'Pipfile.lock', 'Use the lockfile according to the repository instructions.')
         return True
+
+    def python_requirement(self, requirement, evidence, field):
+        """Compare the running interpreter with a declared version requirement."""
+        result = compare_python(requirement)
+        if result is False:
+            self.emit('error', 'python-version', 'Current SetupDoctor Python does not satisfy a supported version constraint.',
+                      evidence, f'Inspect {field} and activate a compatible Python interpreter; rerun SetupDoctor there.')
+        elif result is True:
+            self.emit('info', 'python-version', 'Current SetupDoctor Python satisfies the supported version constraints.',
+                      evidence, 'Use this interpreter for local setup.')
+        else:
+            self.emit('warning', 'python-version-unknown', 'Complex Python version requirement was not evaluated.',
+                      evidence, 'Compare python --version with the declared requirement manually.')
+
+    def setup_cfg_requirement(self):
+        """Read the static [options] python_requires of a legacy setup.cfg: no interpolation, no setup.py."""
+        text = self.read('setup.cfg')
+        if text is None:
+            return
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read_string(text)
+        except configparser.Error:
+            # Deliberately do not show exceptions that could quote sensitive values.
+            self.emit('error', 'manifest-invalid', 'Manifest is malformed or not an object.', 'setup.cfg',
+                      'Validate its syntax before attempting setup.')
+            return
+        requirement = parser.get('options', 'python_requires', fallback=None)
+        if requirement and requirement.strip():
+            self.python_requirement(requirement, 'setup.cfg:options.python_requires', 'python_requires')
 
     def requirements_includes(self):
         """Follow bounded, simple local pip requirement/constraint includes."""
@@ -398,6 +431,7 @@ class Scan:
         self.environment()
         return {
             'schema_version': 2,
+            'setupdoctor_version': __version__,
             'scan_mode': 'read-only; no project commands executed',
             'scope': 'root manifests; bounded recursive static env reference scan',
             'python_version': '.'.join(map(str, sys.version_info[:3])),
@@ -433,22 +467,31 @@ def discover_projects(root):
     return projects, capped
 
 def _workspace_patterns(root):
-    """Read simple npm/Yarn/Bun workspace globs from JSON, no arbitrary evaluation."""
+    """Read simple npm/Yarn/Bun workspace globs from JSON, no arbitrary evaluation.
+
+    Returns the supported patterns and whether the declaration also holds entries discovery
+    cannot apply, such as recursive or negated globs. Those entries are dropped, not echoed."""
     scan = Scan(root)
     if not scan.exists('package.json'):
-        return ()
+        return (), False
     manifest = scan.manifest('package.json', json.loads)
     if manifest is None:
-        return ()
+        return (), False
     config = manifest.get('workspaces', [])
     if isinstance(config, dict):
         config = config.get('packages', [])
     if not isinstance(config, list):
-        return ()
-    return tuple(p for p in config if isinstance(p, str)
-                 and re.fullmatch(r'[A-Za-z0-9_./*?-]{1,160}', p)
-                 and not p.startswith('/') and '..' not in p.split('/')
-                 and '**' not in p and not p.startswith('.'))
+        return (), config != []
+    supported = []
+    unverified = False
+    for pattern in config:
+        if (isinstance(pattern, str) and re.fullmatch(r'[A-Za-z0-9_./*?-]{1,160}', pattern)
+                and not pattern.startswith('/') and '..' not in pattern.split('/')
+                and '**' not in pattern and not pattern.startswith('.')):
+            supported.append(pattern)
+        else:
+            unverified = True
+    return tuple(supported), unverified
 
 def _declared_member(relative, patterns):
     """Match supported simple workspace globs, one path segment at a time."""
@@ -461,7 +504,7 @@ def _declared_member(relative, patterns):
 def scan_workspace(root):
     root = root.resolve()
     members, capped = discover_projects(root)
-    patterns = _workspace_patterns(root)
+    patterns, patterns_unverified = _workspace_patterns(root)
     manager_locks = [name for name in PINS if (root/name).is_file()
                      and not (root/name).is_symlink()]
     # npm/Yarn/Bun JSON workspaces only. pnpm YAML is detected but not parsed.
@@ -486,9 +529,16 @@ def scan_workspace(root):
         findings.append(asdict(Finding('info', 'workspace-pnpm-unparsed',
             'pnpm workspace declaration detected; YAML patterns were not parsed.',
             'pnpm-workspace.yaml', 'Review membership and the shared root lockfile manually.')))
+    if patterns_unverified:
+        findings.append(asdict(Finding('warning', 'workspace-patterns-unsupported',
+            'Some Node workspace patterns are not supported; the members they name were not verified.',
+            'package.json:workspaces',
+            'Scan the affected application directories directly, or use simple globs such as apps/*.')))
     summary = {s: sum(p['summary'][s] for p in projects)
                + sum(f['severity'] == s for f in findings) for s in ('error','warning','info')}
-    return {'schema_version': 2, 'scan_mode': 'read-only; no project commands executed',
+    return {'schema_version': 2, 'setupdoctor_version': __version__,
+            'python_version': '.'.join(map(str, sys.version_info[:3])),
+            'scan_mode': 'read-only; no project commands executed',
             'scope': 'bounded workspace manifest discovery; per-project source scans',
             'projects': projects, 'workspace_findings': findings,
             'summary': summary, 'discovery_capped': capped}
@@ -595,6 +645,8 @@ def compare_python(spec):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Read-only local checkout setup diagnostics')
     parser.add_argument('path', nargs='?', default='.', help='project root to inspect')
+    parser.add_argument('--version', action='version', version=f'SetupDoctor {__version__}',
+                        help='show SetupDoctor version and exit without scanning')
     parser.add_argument('--json', action='store_true', help='machine-readable report')
     parser.add_argument('--workspace', action='store_true', help='discover nested Python and Node packages')
     parser.add_argument('--fail-on', choices=('error', 'warning'), default='error',
@@ -607,7 +659,7 @@ def main(argv=None):
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print('SetupDoctor | local, read-only | Python + Node')
+        print(f'SetupDoctor {__version__} | local, read-only | Python + Node')
         print('No project commands executed. Environment names only.\n')
         groups = [(p['project'], p['findings']) for p in report['projects']] if args.workspace else [('.', report['findings'])]
         if args.workspace and report['workspace_findings']:
