@@ -220,10 +220,9 @@ class Scan:
             project = manifest.get('project', {})
             if not isinstance(project, dict):
                 project = {}
-            requirement = project.get('requires-python')
-            if isinstance(requirement, str):
-                self.python_requirement(requirement, 'pyproject.toml:project.requires-python', 'requires-python')
-            elif 'requires-python' not in project:
+            if 'requires-python' in project:
+                self.python_requirement(project['requires-python'], 'pyproject.toml:project.requires-python', 'requires-python')
+            else:
                 dependencies = manifest
                 for section in ('tool', 'poetry', 'dependencies'):
                     dependencies = dependencies.get(section, {}) if isinstance(dependencies, dict) else {}

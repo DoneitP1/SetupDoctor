@@ -189,6 +189,31 @@ class TestSetupDoctor(unittest.TestCase):
                 found = [f for f in self.scan()['findings'] if f['code'] in ('python-version', 'python-version-unknown')]
                 self.assertEqual([(f['severity'], f['evidence']) for f in found], [(severity, evidence)])
 
+    def test_present_pep621_python_requirement_is_reported_without_poetry_fallback(self):
+        cases = (
+            ('3.12', 'python-version-unknown', 'warning', 0),
+            ('12', 'python-version-unknown', 'warning', 0),
+            ('["SYNTHETIC_PRIVATE_VALUE"]', 'python-version-unknown', 'warning', 0),
+            ('{version = "SYNTHETIC_PRIVATE_VALUE"}', 'python-version-unknown', 'warning', 0),
+            ('true', 'python-version-unknown', 'warning', 0),
+            ('""', 'python-version-unknown', 'warning', 0),
+            ('"SYNTHETIC_PRIVATE_VALUE"', 'python-version-unknown', 'warning', 0),
+            ('">=3.11, <4"', 'python-version', 'info', 0),
+            ('"<3.0"', 'python-version', 'error', 1),
+        )
+        for value, code, severity, status in cases:
+            with self.subTest(value=value):
+                self.write('pyproject.toml', '[project]\nrequires-python = ' + value +
+                           '\n[tool.poetry.dependencies]\npython = "<3.0"\n')
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), patch('subprocess.run', side_effect=AssertionError('unexpected execution')):
+                    self.assertEqual(main([str(self.root), '--json']), status)
+                self.assertNotIn('SYNTHETIC_PRIVATE_VALUE', output.getvalue())
+                findings = json.loads(output.getvalue())['findings']
+                found = [(f['code'], f['severity'], f['evidence']) for f in findings
+                         if f['code'] in ('python-version', 'python-version-unknown')]
+                self.assertEqual(found, [(code, severity, 'pyproject.toml:project.requires-python')])
+
     def test_legacy_poetry_dependencies_without_python(self):
         for declaration in ('[tool.poetry.dependencies]\nrequests = "*"\n',
                             '[tool.poetry]\ndependencies = []\n',
